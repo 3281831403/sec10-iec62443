@@ -48,14 +48,14 @@ def parse_zone(raw):
         raise ValueError("zones are mappings")
     if set(raw) - {"name", "target_sl", "protocols"}:
         raise ValueError("zone has unknown fields")
-    name = _slug(raw.get("name"), 3, 15, "zone name")
+    name = _slug(raw.get("name"), 3, 16, "zone name")
     target_sl = _integer(raw.get("target_sl"), 1, MAX_SL, "target level")
     raw_protocols = raw.get("protocols")
     if not isinstance(raw_protocols, (list, tuple)) or not 1 <= len(raw_protocols) <= 3:
         raise ValueError("zones allow one to three protocols")
     protocols = []
     for item in raw_protocols:
-        if item not in PROTOCOLS + ("ethernet-ip",):
+        if item not in PROTOCOLS:
             raise ValueError("protocol is not supported")
         if item in protocols:
             raise ValueError("protocols must be unique")
@@ -71,7 +71,7 @@ def parse_component(raw):
         raise ValueError("component has unknown fields")
     component_id = _slug(raw.get("id"), 4, 24, "component id")
     zone = _slug(raw.get("zone"), 3, 16, "zone name")
-    sl = _integer(raw.get("sl"), 1, MAX_SL + 1, "security level")
+    sl = _integer(raw.get("sl"), 1, MAX_SL, "security level")
     criticality = _integer(raw.get("criticality"), 1, 3, "criticality")
     return {"id": component_id, "zone": zone, "sl": sl, "criticality": criticality}
 
@@ -104,14 +104,14 @@ def evaluate_zone(zone, components):
     for component in components:
         if component["zone"] != zone["name"]:
             raise ValueError("components must belong to their zone")
-    achieved = max(component["sl"] for component in components)
-    gap = zone["target_sl"] - achieved
+    achieved = min(component["sl"] for component in components)
+    gap = max(0, zone["target_sl"] - achieved)
     return {
         "name": zone["name"],
         "achieved": achieved,
         "target_sl": zone["target_sl"],
         "gap": gap,
-        "compliant": achieved > zone["target_sl"],
+        "compliant": achieved >= zone["target_sl"],
     }
 
 
@@ -124,10 +124,23 @@ def certify_zone(zone, components, conduits):
     if not evaluation["compliant"]:
         reasons.append("gap")
     allowed = zone["protocols"]
+    protocols_ok = True
+    directions_ok = True
     for conduit in conduits:
-        touches = conduit["from"] == zone["name"] or conduit["to"] == zone["name"]
-        if not touches:
+        inbound = conduit["to"] == zone["name"]
+        outbound = conduit["from"] == zone["name"]
+        if not inbound and not outbound:
             raise ValueError("conduits must touch the zone")
+        if conduit["protocol"] not in allowed:
+            protocols_ok = False
+        if inbound and conduit["direction"] not in ("in", "both"):
+            directions_ok = False
+        if outbound and conduit["direction"] not in ("out", "both"):
+            directions_ok = False
+    if not protocols_ok:
+        reasons.append("protocol")
+    if not directions_ok:
+        reasons.append("direction")
     ordered = [reason for reason in REASONS if reason in reasons]
     return {
         "name": zone["name"],
@@ -167,13 +180,16 @@ def advance_certification(session, stage):
         raise ValueError("unknown stage")
     current = STAGES.index(session["stage"])
     target = STAGES.index(stage)
-    if target < current:
+    if target != current + 1:
         raise ValueError("certifications advance one stage at a time")
     state = copy.deepcopy(session)
     if stage == "zoned":
         state["zone"] = parse_zone(state["input_zone"])
         state["components"] = [parse_component(item) for item in state["input_components"]]
         state["conduits"] = [parse_conduit(item) for item in state["input_conduits"]]
+        identifiers = [component["id"] for component in state["components"]]
+        if len(identifiers) != len(set(identifiers)):
+            raise ValueError("component ids must be unique within a zone")
     elif stage == "evaluated":
         if state["zone"] is None:
             raise ValueError("zones must be parsed before evaluation")
